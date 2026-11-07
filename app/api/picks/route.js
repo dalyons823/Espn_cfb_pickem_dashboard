@@ -230,12 +230,25 @@ export async function GET(request) {
     function isTeamMatch(propTeamName, eventTeamNames) {
       if (!propTeamName) return false;
       const raw = String(propTeamName).trim().toLowerCase();
+      // 1. Exact match against abbreviation, shortDisplayName, location, or displayName
       if (eventTeamNames.includes(raw)) return true;
-      const cleanTokens = raw.replace(/[^a-z0-9]/g, ' ').split(/\s+/).filter(t => t.length > 2 && !['state', 'the', 'university', 'college'].includes(t));
-      if (cleanTokens.length > 0) {
-        return eventTeamNames.some(n => cleanTokens.every(token => n.includes(token)));
-      }
-      return false;
+
+      // 2. Tokenized word match — prevents "Kentucky" from matching "Western Kentucky" or "Tennessee" from matching "Middle Tennessee"
+      const normalize = (str) =>
+        str.replace(/[^a-z0-9]/g, ' ').trim().split(/\s+/).filter(t => !['the', 'university', 'of', 'college'].includes(t));
+
+      const propTokens = normalize(raw);
+      if (propTokens.length === 0) return false;
+
+      return eventTeamNames.some(candidate => {
+        const candTokens = normalize(candidate);
+        // Every token in prop must exist as a full word in candidate, AND candidate can't have extra directional/state qualifiers
+        const modifiers = ['western', 'eastern', 'northern', 'southern', 'middle', 'central', 'state', 'tech', 'a&m', 'am'];
+        const hasExtraModifier = candTokens.some(t => modifiers.includes(t) && !propTokens.includes(t));
+        if (hasExtraModifier) return false;
+
+        return propTokens.every(token => candTokens.includes(token));
+      });
     }
 
     // 4. Match ONLY the 10 Pick'em games first
@@ -253,14 +266,22 @@ export async function GET(request) {
       const rawHome = outcomes[1]?.shortDisplayName || outcomes[1]?.abbreviation || outcomes[1]?.name || outcomes[1]?.caption || 'Home';
       const outcomeAwayId = outcomes[0]?.id ? String(outcomes[0].id) : null;
       const outcomeHomeId = outcomes[1]?.id ? String(outcomes[1].id) : null;
+      const propEventId = String(rawProp.eventId || outcomes[0]?.eventId || outcomes[1]?.eventId || '');
 
       let matchedEvent = null;
-      for (const ev of scoreboardEvents) {
-        const awayMatches = isTeamMatch(rawAway, ev.awayNames) || isTeamMatch(rawAway, ev.homeNames);
-        const homeMatches = isTeamMatch(rawHome, ev.homeNames) || isTeamMatch(rawHome, ev.awayNames);
-        if (awayMatches && homeMatches) {
-          matchedEvent = ev;
-          break;
+      // Priority 1: Direct ESPN Event ID match
+      if (propEventId) {
+        matchedEvent = scoreboardEvents.find(ev => ev.id === propEventId) || null;
+      }
+      // Priority 2: Strict team name match
+      if (!matchedEvent) {
+        for (const ev of scoreboardEvents) {
+          const awayMatches = isTeamMatch(rawAway, ev.awayNames) || isTeamMatch(rawAway, ev.homeNames);
+          const homeMatches = isTeamMatch(rawHome, ev.homeNames) || isTeamMatch(rawHome, ev.awayNames);
+          if (awayMatches && homeMatches) {
+            matchedEvent = ev;
+            break;
+          }
         }
       }
 
@@ -515,7 +536,7 @@ export async function GET(request) {
     }
 
     const rawSha = (process.env.VERCEL_GIT_COMMIT_SHA || process.env.NEXT_PUBLIC_VERCEL_GIT_COMMIT_SHA || 'live').slice(0, 7);
-    const buildHash = `${rawSha}-v17-opt`;
+    const buildHash = `${rawSha}-v18-opt`;
 
     const payload = {
       myUser,
