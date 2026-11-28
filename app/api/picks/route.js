@@ -1,5 +1,7 @@
 import { NextResponse } from 'next/server';
 
+export const dynamic = 'force-dynamic';
+
 const CHALLENGE_SLUG = process.env.NEXT_PUBLIC_ESPN_CHALLENGE_SLUG || "college-football-pickem-2026";
 const GROUP_ID = process.env.NEXT_PUBLIC_ESPN_GROUP_ID || "c57ecf8d-d7fd-3702-8bd3-29159f25ece2";
 
@@ -15,18 +17,18 @@ export async function GET(request) {
     const forceRefresh = searchParams.get('force') === '1';
     const now = Date.now();
 
-    // 1. Check in-memory response cache first (protects CPU even if query params vary)
+    // 1. Short 15s in-memory coalescing cache for live weeks (10 min for past weeks)
     const cacheKey = requestedWeek ? `wk_${requestedWeek}` : 'wk_current';
     const cached = responseCache.get(cacheKey);
     const isPastWeekRequest = requestedWeek && cachedCurrentWeek.week && Number(requestedWeek) < cachedCurrentWeek.week;
-    const ttl = isPastWeekRequest ? 600_000 : 30_000; // 10 min for past weeks, 30s for active week
+    const ttl = isPastWeekRequest ? 600_000 : 15_000;
 
     if (!forceRefresh && cached && (now - cached.timestamp < ttl)) {
       return NextResponse.json(cached.payload, {
         headers: {
           'Cache-Control': isPastWeekRequest
-            ? 'public, s-maxage=600, stale-while-revalidate=1200'
-            : 'public, s-maxage=30, stale-while-revalidate=30'
+            ? 'public, s-maxage=600'
+            : 'public, s-maxage=15, must-revalidate'
         }
       });
     }
@@ -35,11 +37,11 @@ export async function GET(request) {
     let currentWeek = cachedCurrentWeek.week || 6;
     let activeProps = [];
 
-    // 2. Fetch challenge propositions (cached for 10 minutes since slates don't change mid-week)
-    if (now - cachedCurrentWeek.timestamp > 600_000 || !cachedCurrentWeek.propsByWeek.size) {
+    // 2. Fetch challenge propositions (cached in memory for 10 min since weekly slates don't change)
+    if (forceRefresh || now - cachedCurrentWeek.timestamp > 600_000 || !cachedCurrentWeek.propsByWeek.size) {
       const chalResCurrent = await fetch(
-        `https://gambit-api.fantasy.espn.com/apis/v1/challenges/${CHALLENGE_SLUG}?view=chui_pagetype_make_picks`,
-        { next: { revalidate: 600 } }
+        `https://gambit-api.fantasy.espn.com/apis/v1/challenges/${CHALLENGE_SLUG}?view=chui_pagetype_make_picks&_=${now}`,
+        { cache: 'no-store' }
       );
       if (chalResCurrent.ok) {
         const chalDataCurrent = await chalResCurrent.json();
@@ -52,10 +54,10 @@ export async function GET(request) {
 
     activeWeek = requestedWeek ? Number(requestedWeek) : currentWeek;
 
-    if (!cachedCurrentWeek.propsByWeek.has(activeWeek)) {
+    if (forceRefresh || !cachedCurrentWeek.propsByWeek.has(activeWeek)) {
       const chalResPast = await fetch(
-        `https://gambit-api.fantasy.espn.com/apis/v1/challenges/${CHALLENGE_SLUG}?view=chui_pagetype_make_picks&scoringPeriodId=${activeWeek}`,
-        { next: { revalidate: 3600 } }
+        `https://gambit-api.fantasy.espn.com/apis/v1/challenges/${CHALLENGE_SLUG}?view=chui_pagetype_make_picks&scoringPeriodId=${activeWeek}&_=${now}`,
+        { cache: 'no-store' }
       );
       if (chalResPast.ok) {
         const pastData = await chalResPast.json();
@@ -73,12 +75,12 @@ export async function GET(request) {
       return false;
     });
 
-    // 3. Fetch FBS Scoreboard (WITHOUT fetching 80 summary endpoints yet!)
+    // 3. Always fetch fresh FBS Scoreboard (no Data Cache stacking)
     let scoreboardEvents = [];
     try {
       const sbRes = await fetch(
-        `https://site.api.espn.com/apis/site/v2/sports/football/college-football/scoreboard?groups=80&limit=300&week=${activeWeek}`,
-        { next: { revalidate: 30 } }
+        `https://site.api.espn.com/apis/site/v2/sports/football/college-football/scoreboard?groups=80&limit=300&week=${activeWeek}&_=${now}`,
+        { cache: 'no-store' }
       );
       if (sbRes.ok) {
         const sbData = await sbRes.json();
@@ -230,10 +232,8 @@ export async function GET(request) {
     function isTeamMatch(propTeamName, eventTeamNames) {
       if (!propTeamName) return false;
       const raw = String(propTeamName).trim().toLowerCase();
-      // 1. Exact match against abbreviation, shortDisplayName, location, or displayName
       if (eventTeamNames.includes(raw)) return true;
 
-      // 2. Tokenized word match — prevents "Kentucky" from matching "Western Kentucky" or "Tennessee" from matching "Middle Tennessee"
       const normalize = (str) =>
         str.replace(/[^a-z0-9]/g, ' ').trim().split(/\s+/).filter(t => !['the', 'university', 'of', 'college'].includes(t));
 
@@ -242,7 +242,6 @@ export async function GET(request) {
 
       return eventTeamNames.some(candidate => {
         const candTokens = normalize(candidate);
-        // Every token in prop must exist as a full word in candidate, AND candidate can't have extra directional/state qualifiers
         const modifiers = ['western', 'eastern', 'northern', 'southern', 'middle', 'central', 'state', 'tech', 'a&m', 'am'];
         const hasExtraModifier = candTokens.some(t => modifiers.includes(t) && !propTokens.includes(t));
         if (hasExtraModifier) return false;
@@ -269,11 +268,9 @@ export async function GET(request) {
       const propEventId = String(rawProp.eventId || outcomes[0]?.eventId || outcomes[1]?.eventId || '');
 
       let matchedEvent = null;
-      // Priority 1: Direct ESPN Event ID match
       if (propEventId) {
         matchedEvent = scoreboardEvents.find(ev => ev.id === propEventId) || null;
       }
-      // Priority 2: Strict team name match
       if (!matchedEvent) {
         for (const ev of scoreboardEvents) {
           const awayMatches = isTeamMatch(rawAway, ev.awayNames) || isTeamMatch(rawAway, ev.homeNames);
@@ -366,7 +363,7 @@ export async function GET(request) {
       };
     });
 
-    // 5. Fetch Win Probability ONLY for the <=10 matched Pick'em games (and cache finished games permanently!)
+    // 5. Fetch Win Probability ONLY for the <=10 matched Pick'em games (cache Final games permanently in memory)
     await Promise.all(matchedEventsToFetchSummary.map(async (ev) => {
       if (finalWinProbCache.has(ev.id)) {
         ev.scoreInfo.winProbHistory = finalWinProbCache.get(ev.id);
@@ -374,13 +371,12 @@ export async function GET(request) {
       }
       try {
         const sumRes = await fetch(
-          `https://site.api.espn.com/apis/site/v2/sports/football/college-football/summary?event=${ev.id}`,
-          { next: { revalidate: ev.scoreInfo.state === 'post' ? 86400 : 30 } }
+          `https://site.api.espn.com/apis/site/v2/sports/football/college-football/summary?event=${ev.id}&_=${now}`,
+          { cache: 'no-store' }
         );
         if (sumRes.ok) {
           const sumData = await sumRes.json();
           const wpArray = sumData.winprobability || [];
-          // Downsample to max ~40 points to save JSON payload & SVG math
           const step = Math.max(1, Math.floor(wpArray.length / 40));
           const history = wpArray
             .filter((_, idx) => idx % step === 0 || idx === wpArray.length - 1)
@@ -403,9 +399,9 @@ export async function GET(request) {
       return (propMap[a]?.title || '').localeCompare(propMap[b]?.title || '');
     });
 
-    // 6. Fetch group entries (revalidates every 30s instead of uncached on every hit)
-    const groupUrl = `https://gambit-api.fantasy.espn.com/apis/v1/challenges/${CHALLENGE_SLUG}/groups/${GROUP_ID}?view=mGroup&view=mSettings&view=mScoreboard&scoringPeriodId=${activeWeek}`;
-    const groupRes = await fetch(groupUrl, { next: { revalidate: 30 } });
+    // 6. Fetch fresh group entries whenever the 15s cache refreshes
+    const groupUrl = `https://gambit-api.fantasy.espn.com/apis/v1/challenges/${CHALLENGE_SLUG}/groups/${GROUP_ID}?view=mGroup&view=mSettings&view=mScoreboard&scoringPeriodId=${activeWeek}&_=${now}`;
+    const groupRes = await fetch(groupUrl, { cache: 'no-store' });
     const gData = groupRes.ok ? await groupRes.json() : {};
     const entries = gData.entries || [];
     const challengeId = gData.challengeId || gData.challenge?.id || CHALLENGE_SLUG;
@@ -439,8 +435,8 @@ export async function GET(request) {
       let scoreVal = extractScore(e.score) ?? extractScore(e.points) ?? extractScore(e.overallScore) ?? extractScore(e);
 
       const fetchSlug = challengeId ? challengeId : CHALLENGE_SLUG;
-      const entryUrl = `https://gambit-api.fantasy.espn.com/apis/v1/challenges/${fetchSlug}/entries/${e.id}?view=mScoreboard&scoringPeriodId=${activeWeek}`;
-      const eRes = await fetch(entryUrl, { next: { revalidate: 60 } });
+      const entryUrl = `https://gambit-api.fantasy.espn.com/apis/v1/challenges/${fetchSlug}/entries/${e.id}?view=mScoreboard&scoringPeriodId=${activeWeek}&_=${now}`;
+      const eRes = await fetch(entryUrl, { cache: 'no-store' });
       if (!eRes.ok) return { entryId, userName, picks: [], scoreVal: scoreVal || 0, periodScores: {} };
       const eData = await eRes.json();
 
@@ -536,7 +532,7 @@ export async function GET(request) {
     }
 
     const rawSha = (process.env.VERCEL_GIT_COMMIT_SHA || process.env.NEXT_PUBLIC_VERCEL_GIT_COMMIT_SHA || 'live').slice(0, 7);
-    const buildHash = `${rawSha}-v18-opt`;
+    const buildHash = `${rawSha}-v19-fresh`;
 
     const payload = {
       myUser,
@@ -557,8 +553,8 @@ export async function GET(request) {
     return NextResponse.json(payload, {
       headers: {
         'Cache-Control': isPastWeekRequest
-          ? 'public, s-maxage=600, stale-while-revalidate=1200'
-          : 'public, s-maxage=30, stale-while-revalidate=30'
+          ? 'public, s-maxage=600'
+          : 'public, s-maxage=15, must-revalidate'
       }
     });
   } catch (err) {
