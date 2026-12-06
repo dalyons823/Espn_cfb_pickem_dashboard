@@ -138,7 +138,7 @@ export default function MatrixDashboard() {
   const hasLiveGames = (data?.activeProps || []).some(prId => data?.propMap?.[prId]?.score?.state === 'in');
 
   useEffect(() => {
-    const intervalMs = hasLiveGames ? 45000 : 300000; // 45s live, 5m idle
+    const intervalMs = hasLiveGames ? 45000 : 300000;
 
     const refreshInterval = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
@@ -207,24 +207,54 @@ export default function MatrixDashboard() {
 
   const userStats = useMemo(() => {
     const stats = {};
+    // Standard 10-game Confidence slate totals 55 pts (1..10); fallback if slate size differs
+    const totalSlatePts = activeProps.length === 10 ? 55 : (activeProps.length * (activeProps.length + 1)) / 2;
+
     allUsers.forEach(u => {
       let earnedPts = 0, liveLeadingPts = 0, weekLostPts = 0;
+
+      // Determine which confidence point values the user actually assigned this week so unpicked games deduct their unused value
+      const usedPts = new Set();
+      activeProps.forEach(prId => {
+        const pts = pickMap[u]?.[prId]?.pts;
+        if (typeof pts === 'number' && pts > 0) usedPts.add(pts);
+      });
+      const unusedPts = [];
+      for (let v = 1; v <= activeProps.length; v++) {
+        if (!usedPts.has(v)) unusedPts.push(v);
+      }
+      let unusedIdx = 0;
+
       activeProps.forEach(prId => {
         const p = pickMap[u]?.[prId];
-        const pts = p?.pts || 0;
         const sc = propMap[prId]?.score;
-        const isFinal = sc?.state === 'post', isLive = sc?.state === 'in', leader = sc?.leader;
+        const isFinal = sc?.state === 'post';
+        const isLive = sc?.state === 'in';
+        const leader = sc?.leader;
+        const hasPick = Boolean(p && p.side);
 
+        if (!hasPick) {
+          // Game has already kicked off (live or final) with no pick submitted -> automatic loss
+          if (isLive || isFinal) {
+            const lostVal = (typeof p?.pts === 'number' && p.pts > 0)
+              ? p.pts
+              : (unusedPts[unusedIdx++] || 0);
+            weekLostPts += lostVal;
+          }
+          return;
+        }
+
+        const pts = p.pts || 0;
         if (isFinal) {
-          if (p?.side && leader && leader !== 'tie' && p.side === leader) earnedPts += pts;
+          if (leader && leader !== 'tie' && p.side === leader) earnedPts += pts;
           else weekLostPts += pts;
-        } else if (isLive && p?.side && leader && leader !== 'tie' && p.side === leader) {
+        } else if (isLive && leader && leader !== 'tie' && p.side === leader) {
           liveLeadingPts += pts;
         }
       });
 
       const asItStands = earnedPts + liveLeadingPts;
-      const maxPossible = 55 - weekLostPts;
+      const maxPossible = Math.max(0, totalSlatePts - weekLostPts);
       
       let pastTotal = 0;
       for (let w = 1; w < weekNumber; w++) {
@@ -365,8 +395,29 @@ export default function MatrixDashboard() {
     const team = resolveTeamName(pickObj, prId);
     const pickedLogo = pickObj?.side === 'away' ? propInfo.awayLogo : (pickObj?.side === 'home' ? propInfo.homeLogo : '');
 
+    // Missing pick handling: Hidden before kickoff, automatic loss (red X pill) once game starts
     if (!pickObj || !pickObj.side || team === '—') {
-      if (isPreGame) return <div className="frosted-hidden-pill" title="Pick concealed until kickoff"><span style={{ fontSize: '8px', opacity: 0.8 }}>🔒</span><span>Hidden</span></div>;
+      if (isPreGame) {
+        return <div className="frosted-hidden-pill" title="Pick concealed until kickoff"><span style={{ fontSize: '8px', opacity: 0.8 }}>🔒</span><span>Hidden</span></div>;
+      }
+      if (isLive || isFinished) {
+        return (
+          <div
+            className="pill-box"
+            style={{
+              background: 'rgba(127, 29, 29, 0.35)',
+              color: '#fca5a5',
+              border: '1.5px solid #ef4444',
+              opacity: isFinished ? '0.65' : '1'
+            }}
+            title="No pick submitted before kickoff (Loss)"
+          >
+            <span style={{ fontSize: '10px', fontWeight: 800, letterSpacing: '0.02em' }}>NO PICK</span>
+            {pickObj?.pts ? <span className="badge-pts" style={{ background: 'rgba(239, 68, 68, 0.35)' }}>{pickObj.pts}</span> : null}
+            <span className="pill-badge" style={{ background: '#ef4444', color: '#fff' }}>✕</span>
+          </div>
+        );
+      }
       return <span style={{ color: '#475569' }}>—</span>;
     }
 
@@ -416,10 +467,16 @@ export default function MatrixDashboard() {
     let csv = `Matchup (Wk ${weekNumber}),` + exportUsers.map(u => `"${(userNames[u] || u).replace(/"/g, '""')} (${userStats[u]?.totalWithWeek || 0} pts)"`).join(',') + '\n';
     activeProps.forEach((prId, gIdx) => {
       const propInfo = propMap[prId] || { title: `Game #${gIdx + 1}` };
+      const sc = propInfo.score;
+      const isStarted = sc?.state === 'in' || sc?.state === 'post';
       const row = [`"${propInfo.title.replace(/"/g, '""')}"`];
       exportUsers.forEach(u => {
         const p = pickMap[u]?.[prId], team = resolveTeamName(p, prId);
-        row.push(`"${team !== '—' ? `${team}${p?.pts ? ` (${p.pts})` : ''}` : '—'}"`);
+        if (team !== '—') {
+          row.push(`"${team}${p?.pts ? ` (${p.pts})` : ''}"`);
+        } else {
+          row.push(isStarted ? '"NO PICK (Loss)"' : '"—"');
+        }
       });
       csv += row.join(',') + '\n';
     });
