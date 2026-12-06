@@ -37,7 +37,7 @@ export async function GET(request) {
     let currentWeek = cachedCurrentWeek.week || 6;
     let activeProps = [];
 
-    // 2. Fetch challenge propositions (cached in memory for 10 min since weekly slates don't change)
+    // 2. Fetch challenge propositions
     if (forceRefresh || now - cachedCurrentWeek.timestamp > 600_000 || !cachedCurrentWeek.propsByWeek.size) {
       const chalResCurrent = await fetch(
         `https://gambit-api.fantasy.espn.com/apis/v1/challenges/${CHALLENGE_SLUG}?view=chui_pagetype_make_picks&_=${now}`,
@@ -75,7 +75,7 @@ export async function GET(request) {
       return false;
     });
 
-    // 3. Always fetch fresh FBS Scoreboard (no Data Cache stacking)
+    // 3. Fetch fresh FBS Scoreboard
     let scoreboardEvents = [];
     try {
       const sbRes = await fetch(
@@ -250,7 +250,7 @@ export async function GET(request) {
       });
     }
 
-    // 4. Match ONLY the 10 Pick'em games first
+    // 4. Match ONLY the Pick'em games and align outcome IDs directly by team name (fixes neutral-site home/away swaps)
     const propMap = {};
     const contestPropIds = [];
     const matchedEventsToFetchSummary = [];
@@ -261,10 +261,9 @@ export async function GET(request) {
       contestPropIds.push(idStr);
 
       const outcomes = rawProp.possibleOutcomes || rawProp.outcomes || [];
-      const rawAway = outcomes[0]?.shortDisplayName || outcomes[0]?.abbreviation || outcomes[0]?.name || outcomes[0]?.caption || 'Away';
-      const rawHome = outcomes[1]?.shortDisplayName || outcomes[1]?.abbreviation || outcomes[1]?.name || outcomes[1]?.caption || 'Home';
-      const outcomeAwayId = outcomes[0]?.id ? String(outcomes[0].id) : null;
-      const outcomeHomeId = outcomes[1]?.id ? String(outcomes[1].id) : null;
+      const getOutcomeLabel = (o) => o?.shortDisplayName || o?.abbreviation || o?.name || o?.caption || '';
+      const rawTeam0 = getOutcomeLabel(outcomes[0]) || 'Away';
+      const rawTeam1 = getOutcomeLabel(outcomes[1]) || 'Home';
       const propEventId = String(rawProp.eventId || outcomes[0]?.eventId || outcomes[1]?.eventId || '');
 
       let matchedEvent = null;
@@ -273,9 +272,9 @@ export async function GET(request) {
       }
       if (!matchedEvent) {
         for (const ev of scoreboardEvents) {
-          const awayMatches = isTeamMatch(rawAway, ev.awayNames) || isTeamMatch(rawAway, ev.homeNames);
-          const homeMatches = isTeamMatch(rawHome, ev.homeNames) || isTeamMatch(rawHome, ev.awayNames);
-          if (awayMatches && homeMatches) {
+          const t0Matches = isTeamMatch(rawTeam0, ev.awayNames) || isTeamMatch(rawTeam0, ev.homeNames);
+          const t1Matches = isTeamMatch(rawTeam1, ev.homeNames) || isTeamMatch(rawTeam1, ev.awayNames);
+          if (t0Matches && t1Matches) {
             matchedEvent = ev;
             break;
           }
@@ -286,11 +285,44 @@ export async function GET(request) {
         matchedEventsToFetchSummary.push(matchedEvent);
       }
 
+      // Map each outcome to true scoreboard 'away' or 'home' by matching team names (not array index!)
+      let outcomeAwayId = null;
+      let outcomeHomeId = null;
       let winner = null;
-      if (outcomes[0]?.winner || (rawProp.correctOutcomeId && String(rawProp.correctOutcomeId) === outcomeAwayId)) {
-        winner = 'away';
-      } else if (outcomes[1]?.winner || (rawProp.correctOutcomeId && String(rawProp.correctOutcomeId) === outcomeHomeId)) {
-        winner = 'home';
+
+      if (matchedEvent && outcomes.length >= 2) {
+        outcomes.forEach(out => {
+          if (!out || !out.id) return;
+          const outId = String(out.id);
+          const labels = [out.shortDisplayName, out.abbreviation, out.name, out.caption].filter(Boolean);
+          const isAway = labels.some(lbl => isTeamMatch(lbl, matchedEvent.awayNames));
+          const isHome = labels.some(lbl => isTeamMatch(lbl, matchedEvent.homeNames));
+
+          if (isAway && !isHome) {
+            outcomeAwayId = outId;
+          } else if (isHome && !isAway) {
+            outcomeHomeId = outId;
+          }
+        });
+      }
+
+      // Fallback to index order only if team-name matching couldn't disambiguate
+      if (!outcomeAwayId && !outcomeHomeId) {
+        outcomeAwayId = outcomes[0]?.id ? String(outcomes[0].id) : null;
+        outcomeHomeId = outcomes[1]?.id ? String(outcomes[1].id) : null;
+      } else if (outcomeAwayId && !outcomeHomeId && outcomes.length >= 2) {
+        const other = outcomes.find(o => o?.id && String(o.id) !== outcomeAwayId);
+        if (other) outcomeHomeId = String(other.id);
+      } else if (outcomeHomeId && !outcomeAwayId && outcomes.length >= 2) {
+        const other = outcomes.find(o => o?.id && String(o.id) !== outcomeHomeId);
+        if (other) outcomeAwayId = String(other.id);
+      }
+
+      const winningOutcome = outcomes.find(o => o?.winner) || (rawProp.correctOutcomeId ? outcomes.find(o => String(o.id) === String(rawProp.correctOutcomeId)) : null);
+      if (winningOutcome?.id) {
+        const winId = String(winningOutcome.id);
+        if (winId === outcomeAwayId) winner = 'away';
+        else if (winId === outcomeHomeId) winner = 'home';
       }
 
       let score = matchedEvent?.scoreInfo || null;
@@ -301,14 +333,14 @@ export async function GET(request) {
           statusDetail: 'Final',
           state: 'post',
           leader: winner,
-          awayAbbr: rawAway,
-          homeAbbr: rawHome,
+          awayAbbr: rawTeam0,
+          homeAbbr: rawTeam1,
           winProbHistory: [100]
         };
       }
 
-      const away = matchedEvent?.awayAbbr || rawAway;
-      const home = matchedEvent?.homeAbbr || rawHome;
+      const away = matchedEvent?.awayAbbr || rawTeam0;
+      const home = matchedEvent?.homeAbbr || rawTeam1;
       const awayLogo = matchedEvent?.awayLogo || '';
       const homeLogo = matchedEvent?.homeLogo || '';
       const eventDate = matchedEvent?.date || rawProp.date || rawProp.startTime || rawProp.lockDate;
@@ -363,7 +395,7 @@ export async function GET(request) {
       };
     });
 
-    // 5. Fetch Win Probability ONLY for the <=10 matched Pick'em games (cache Final games permanently in memory)
+    // 5. Fetch Win Probability ONLY for the matched Pick'em games
     await Promise.all(matchedEventsToFetchSummary.map(async (ev) => {
       if (finalWinProbCache.has(ev.id)) {
         ev.scoreInfo.winProbHistory = finalWinProbCache.get(ev.id);
@@ -399,7 +431,7 @@ export async function GET(request) {
       return (propMap[a]?.title || '').localeCompare(propMap[b]?.title || '');
     });
 
-    // 6. Fetch fresh group entries whenever the 15s cache refreshes
+    // 6. Fetch fresh group entries
     const groupUrl = `https://gambit-api.fantasy.espn.com/apis/v1/challenges/${CHALLENGE_SLUG}/groups/${GROUP_ID}?view=mGroup&view=mSettings&view=mScoreboard&scoringPeriodId=${activeWeek}&_=${now}`;
     const groupRes = await fetch(groupUrl, { cache: 'no-store' });
     const gData = groupRes.ok ? await groupRes.json() : {};
@@ -532,7 +564,7 @@ export async function GET(request) {
     }
 
     const rawSha = (process.env.VERCEL_GIT_COMMIT_SHA || process.env.NEXT_PUBLIC_VERCEL_GIT_COMMIT_SHA || 'live').slice(0, 7);
-    const buildHash = `${rawSha}-v19-fresh`;
+    const buildHash = `${rawSha}-v20-neutral-fix`;
 
     const payload = {
       myUser,
